@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use bukospeak_core::proto::audio::FRAME_SAMPLES;
 use bukospeak_core::{MakeSuppressor, Suppression, Suppressor};
 pub use bukospeak_maxine::{Architecture, Kind};
-use bukospeak_maxine::{Effect, Runtime};
+use bukospeak_maxine::{Effect, Platform, Runtime};
 
 use bukospeak_core::install::{self, Progress};
 
@@ -102,5 +102,6 @@ pub fn install(server: &str, architecture: Architecture, progress: impl FnMut(Pr
     if install::is_installed(&folder) {
         return Ok(());
     }
-    install::install(server, &architecture.download(), &folder, progress)
+    let platform = Platform::current().expect("an RTX card is detected only on a supported platform");
+    install::install(server, &platform.download(architecture), &folder, progress)
 }

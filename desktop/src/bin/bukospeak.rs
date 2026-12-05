@@ -142,7 +142,7 @@ fn join(server: &str, input: Option<DeviceId>, output: Option<DeviceId>, process
 }
 
 fn install(server: &str) -> anyhow::Result<Arc<Effects>> {
-    let architecture = nvidia::card().context("NVIDIA's effects need an RTX card under Windows")?;
+    let architecture = nvidia::card().context("NVIDIA's effects need an RTX card under Windows or Linux")?;
     let mut shown = None;
     nvidia::install(server, architecture, |progress| {
         let (what, done, total) = match progress {

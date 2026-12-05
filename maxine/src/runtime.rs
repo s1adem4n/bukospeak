@@ -49,6 +49,11 @@ impl fmt::Display for Status {
 
 type Handle = *mut c_void;
 
+#[cfg(target_os = "linux")]
+type ResetFn = unsafe extern "C" fn(Handle, *mut c_char, i32) -> i32;
+#[cfg(not(target_os = "linux"))]
+type ResetFn = unsafe extern "C" fn(Handle) -> i32;
+
 #[derive(Clone, Copy)]
 struct Api {
     create_effect: unsafe extern "C" fn(*const c_char, *mut Handle) -> i32,
@@ -59,7 +64,7 @@ struct Api {
     get_u32_list: unsafe extern "C" fn(Handle, *const c_char, *mut u32, *mut u32) -> i32,
     load: unsafe extern "C" fn(Handle) -> i32,
     run: unsafe extern "C" fn(Handle, *const *const f32, *const *mut f32, u32, u32) -> i32,
-    reset: unsafe extern "C" fn(Handle) -> i32,
+    reset: ResetFn,
     initialize_logger: unsafe extern "C" fn(i32, i32, *const c_char, *const c_void, *mut c_void) -> i32,
 }
 
@@ -86,21 +91,9 @@ impl Drop for Runtime {
 }
 
 impl Runtime {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn load(root: &Path) -> Result<Self, Error> {
-        use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library as WindowsLibrary};
-
-        let libraries = crate::RUNTIME
-            .iter()
-            .map(|file| {
-                let path = root.join(file);
-                // SAFETY: NVIDIA's libraries do nothing unsound on loading. Loaded by full path and
-                // after what they use, so what the runtime and effects later load by name is loaded.
-                unsafe { WindowsLibrary::load_with_flags(&path, LOAD_WITH_ALTERED_SEARCH_PATH) }
-                    .map(Library::from)
-                    .map_err(|source| Error::Library { path, source })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let libraries = load_libraries(root)?;
         let runtime = libraries.last().expect("the runtime is a library");
         // SAFETY: each type is as `nvAudioEffects.h` declares it, and `Runtime` keeps the
         // library loaded while it holds the pointers.
@@ -121,25 +114,62 @@ impl Runtime {
         Ok(Self { api, root: root.to_owned(), libraries })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub fn load(_root: &Path) -> Result<Self, Error> {
         Err(Error::Unsupported)
     }
 
     pub fn log(&self, severity: Severity) -> Result<(), Error> {
-        const STANDARD_ERROR: i32 = 0;
+        #[cfg(target_os = "linux")]
+        let (level, target) = (
+            match severity {
+                Severity::Fatal | Severity::Error => 0,
+                Severity::Warning => 1,
+                Severity::Info => 2,
+            },
+            1,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let (level, target) = (severity as i32, 0);
         // SAFETY: with standard error as the target, the runtime reads neither the file's name
         // nor the callback, which may be null.
-        check("NvAFX_InitializeLogger", unsafe {
-            (self.api.initialize_logger)(severity as i32, STANDARD_ERROR, ptr::null(), ptr::null(), ptr::null_mut())
-        })
+        check("NvAFX_InitializeLogger", unsafe { (self.api.initialize_logger)(level, target, ptr::null(), ptr::null(), ptr::null_mut()) })
     }
 }
 
-/// # Safety
-///
-/// `T` is the function's type, and the pointer is called only while `library` is loaded.
 #[cfg(windows)]
+fn load_libraries(root: &Path) -> Result<Vec<Library>, Error> {
+    use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library as WindowsLibrary};
+
+    crate::WINDOWS_RUNTIME
+        .iter()
+        .map(|file| {
+            let path = root.join(file);
+            // SAFETY: NVIDIA's libraries do nothing unsound on loading. Loaded by full path and
+            // after what they use, so what the runtime and effects later load by name is loaded.
+            unsafe { WindowsLibrary::load_with_flags(&path, LOAD_WITH_ALTERED_SEARCH_PATH) }
+                .map(Library::from)
+                .map_err(|source| Error::Library { path, source })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn load_libraries(root: &Path) -> Result<Vec<Library>, Error> {
+    use libloading::os::unix::{Library as UnixLibrary, RTLD_GLOBAL, RTLD_NOW};
+
+    let runtime = crate::LINUX_RUNTIME.last().expect("the runtime is a library");
+    let path = root.join(runtime);
+    // SAFETY: NVIDIA's runtime does nothing unsound on loading. Its `$ORIGIN` RPATH resolves
+    // the bundled CUDA/TensorRT libraries and effect `.so`s beside it; `RTLD_GLOBAL` exposes
+    // `libnvinfer_plugin` to the effect `.so`s it later opens with `dlopen`.
+    let library = unsafe { UnixLibrary::open(Some(&path), RTLD_NOW | RTLD_GLOBAL) }
+        .map(Library::from)
+        .map_err(|source| Error::Library { path, source })?;
+    Ok(vec![library])
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 unsafe fn function<T: Copy>(library: &Library, name: &'static CStr) -> Result<T, Error> {
     // SAFETY: the caller vouches for the type.
     unsafe { library.get::<T>(name) }.map(|symbol| *symbol).map_err(|source| Error::Symbol { name, source })
@@ -164,6 +194,8 @@ impl Effect {
         let mut effect = Self { runtime: Arc::clone(runtime), handle };
         let model = runtime.root.join("features").join(kind.feature()).join("models").join(architecture.name()).join(kind.model());
         effect.set_u32(c"input_sample_rate", SAMPLE_RATE)?;
+        #[cfg(target_os = "linux")]
+        effect.set_u32(c"num_streams", 1)?;
         effect.set_path(c"model_path", &model)?;
         let supported = effect.u32_list(c"supported_num_samples_per_frame")?;
         match supported[..] {
@@ -189,8 +221,16 @@ impl Effect {
     }
 
     pub fn reset(&mut self) -> Result<(), Error> {
+        #[cfg(target_os = "linux")]
+        let status = {
+            let mut stream = 1 as c_char;
+            // SAFETY: the handle is the effect's, valid until it drops; one stream matches `num_streams`.
+            unsafe { (self.runtime.api.reset)(self.handle, &mut stream, 1) }
+        };
+        #[cfg(not(target_os = "linux"))]
         // SAFETY: the handle is the effect's, valid until it drops.
-        check("NvAFX_Reset", unsafe { (self.runtime.api.reset)(self.handle) })
+        let status = unsafe { (self.runtime.api.reset)(self.handle) };
+        check("NvAFX_Reset", status)
     }
 
     fn set_u32(&mut self, name: &CStr, value: u32) -> Result<(), Error> {
@@ -232,12 +272,12 @@ impl Drop for Effect {
     }
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, not(any(windows, target_os = "linux"))))]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_runtime_loads_only_on_windows() {
+    fn the_runtime_loads_only_on_windows_and_linux() {
         assert!(matches!(Runtime::load(Path::new(".")), Err(Error::Unsupported)));
     }
 }

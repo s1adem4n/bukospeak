@@ -1,18 +1,14 @@
 use crate::{Architecture, Error};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn detect() -> Result<Option<Architecture>, Error> {
     use std::ffi::{CStr, c_char};
-
-    use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
 
     const CUDA_ERROR_NO_DEVICE: i32 = 100;
     const COMPUTE_CAPABILITY_MAJOR: i32 = 75;
     const COMPUTE_CAPABILITY_MINOR: i32 = 76;
 
-    // SAFETY: the driver's CUDA library does nothing unsound on loading; it is loaded only from
-    // the system folder, where the driver puts it.
-    let Ok(cuda) = (unsafe { Library::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }) else {
+    let Some(cuda) = load_cuda() else {
         // NVIDIA's driver isn't installed.
         return Ok(None);
     };
@@ -54,7 +50,23 @@ pub fn detect() -> Result<Option<Architecture>, Error> {
     Ok(Architecture::of_compute_capability(major, minor).filter(|_| name.contains("RTX")))
 }
 
-#[cfg(not(windows))]
+#[cfg(windows)]
+fn load_cuda() -> Option<libloading::Library> {
+    use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
+
+    // SAFETY: the driver's CUDA library does nothing unsound on loading; it is loaded only from
+    // the system folder, where the driver puts it.
+    unsafe { Library::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok().map(libloading::Library::from)
+}
+
+#[cfg(target_os = "linux")]
+fn load_cuda() -> Option<libloading::Library> {
+    // SAFETY: the driver's CUDA library does nothing unsound on loading; the dynamic linker
+    // resolves the SONAME from the system's configured library paths.
+    unsafe { libloading::Library::new("libcuda.so.1") }.ok()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn detect() -> Result<Option<Architecture>, Error> {
     Ok(None)
 }

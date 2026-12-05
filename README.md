@@ -76,6 +76,7 @@ WAV files in `/data/sounds`, named after what each tells (`joined`, `left`, `cam
 from the server after it joins, and again whenever they changed there.
 
 With `-e BUKOSPEAK_NGC_KEY=…`, an API key of [NGC](https://ngc.nvidia.com), NVIDIA's catalogue,
-the server also offers NVIDIA's noise suppression to members with an RTX card under Windows: the
-first time a card generation asks for it, the server downloads it from NGC (about 1.8 GB) into
-`/data/downloads`, and members then download it from the server (about 1.7 GB).
+the server also offers NVIDIA's noise suppression to members with an RTX card under Windows or
+Linux: the first time a platform and card generation asks for it, the server downloads it from NGC
+(about 1.8–2.0 GB) into `/data/downloads`, and members then download it from the server (about
+1.1–1.7 GB).
