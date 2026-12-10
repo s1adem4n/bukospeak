@@ -1,10 +1,15 @@
+mod process;
+
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bukospeak_core::proto::audio::FRAME_SAMPLES;
 use bukospeak_core::{MakeSuppressor, Suppression, Suppressor};
+use bukospeak_maxine::Platform;
 pub use bukospeak_maxine::{Architecture, Kind};
-use bukospeak_maxine::{Effect, Platform, Runtime};
+
+use self::process::EffectProcess;
+pub use self::process::serve_effect_if_asked;
 
 use bukospeak_core::install::{self, Progress};
 
@@ -22,29 +27,17 @@ fn folder(architecture: Architecture) -> Option<PathBuf> {
 pub struct Effects {
     folder: PathBuf,
     architecture: Architecture,
-    runtime: Mutex<Option<Arc<Runtime>>>,
     failed: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Effects {
     pub fn installed(architecture: Architecture, failed: impl Fn() + Send + Sync + 'static) -> Option<Arc<Self>> {
         let folder = folder(architecture)?;
-        install::is_installed(&folder).then(|| Arc::new(Self { folder, architecture, runtime: Mutex::default(), failed: Box::new(failed) }))
+        install::is_installed(&folder).then(|| Arc::new(Self { folder, architecture, failed: Box::new(failed) }))
     }
 
     pub fn suppression(self: &Arc<Self>, kind: Kind) -> Suppression {
         Suppression::Plugged(Arc::new(Maker { effects: Arc::clone(self), kind }))
-    }
-
-    fn make(&self, kind: Kind) -> Result<Effect, bukospeak_maxine::Error> {
-        let runtime = {
-            let mut runtime = self.runtime.lock().expect("the runtime lock is never poisoned");
-            match &*runtime {
-                Some(loaded) => Arc::clone(loaded),
-                None => Arc::clone(runtime.insert(Arc::new(Runtime::load(&self.folder)?))),
-            }
-        };
-        Effect::new(&runtime, kind, self.architecture)
     }
 }
 
@@ -55,8 +48,8 @@ struct Maker {
 
 impl MakeSuppressor for Maker {
     fn make(&self) -> Option<Box<dyn Suppressor>> {
-        match self.effects.make(self.kind) {
-            Ok(effect) => Some(Box::new(Nvidia { effect, delay: self.kind.delay(), failing: false })),
+        match EffectProcess::start(&self.effects.folder, self.effects.architecture, self.kind) {
+            Ok(process) => Some(Box::new(Nvidia { process: Some(process), effects: Arc::clone(&self.effects), delay: self.kind.delay() })),
             Err(error) => {
                 tracing::warn!("making NVIDIA's {}: {error}", self.kind.name());
                 (self.effects.failed)();
@@ -67,9 +60,18 @@ impl MakeSuppressor for Maker {
 }
 
 struct Nvidia {
-    effect: Effect,
+    // Gone once it failed, which ends its process.
+    process: Option<EffectProcess>,
+    effects: Arc<Effects>,
     delay: usize,
-    failing: bool,
+}
+
+impl Nvidia {
+    fn lose(&mut self, error: &process::Error) {
+        tracing::warn!("NVIDIA's effect: {error}");
+        (self.effects.failed)();
+        self.process = None;
+    }
 }
 
 impl Suppressor for Nvidia {
@@ -78,21 +80,21 @@ impl Suppressor for Nvidia {
     }
 
     fn process(&mut self, frame: &[f32; FRAME_SAMPLES], out: &mut [f32; FRAME_SAMPLES]) {
-        match self.effect.run(frame, out) {
-            Ok(()) => self.failing = false,
-            Err(error) => {
-                if !std::mem::replace(&mut self.failing, true) {
-                    tracing::warn!("running NVIDIA's effect: {error}");
-                }
-                // Better the voice with its noise, and a little early, than none.
+        let ran = self.process.as_mut().map(|process| process.run(frame, out));
+        match ran {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                self.lose(&error);
                 out.copy_from_slice(frame);
             }
+            // Better the voice with its noise, and a little early, than none.
+            None => out.copy_from_slice(frame),
         }
     }
 
     fn reset(&mut self) {
-        if let Err(error) = self.effect.reset() {
-            tracing::warn!("resetting NVIDIA's effect: {error}");
+        if let Some(Err(error)) = self.process.as_mut().map(EffectProcess::reset) {
+            self.lose(&error);
         }
     }
 }

@@ -63,6 +63,7 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
+    nvidia::serve_effect_if_asked();
     match Args::parse().command {
         Command::Devices => devices(),
         Command::Join { server, input, output, suppression, no_echo_cancellation } => {

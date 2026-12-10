@@ -43,6 +43,7 @@ fn main() {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
+    bukospeak_desktop::nvidia::serve_effect_if_asked();
     let folder = bukospeak_desktop::config_folder().expect("the system has a config folder");
     let (actions, asked) = mpsc::unbounded();
     if !instance::take(&folder, actions.clone()) {
