@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -34,6 +34,12 @@ const LIBRARIES: &[&[&str]] = &[
 
 /// The launchers' own folders in their libraries, which are no game.
 const LAUNCHERS: &[&str] = &["Launcher", "Riot Client"];
+
+/// The files Wine runs Windows programs in, so a process of one tells only Wine as its program.
+const WINE_LOADERS: &[&str] = &["wine", "wine64", "wine-preloader", "wine64-preloader"];
+
+/// Where Wine keeps its own programs, as `services.exe` or `explorer.exe`, which no one plays.
+const WINE_SYSTEM: &str = "c:/windows/";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -139,7 +145,31 @@ fn stem(path: &Path) -> String {
 
 /// The program a process runs: its path, or its name where the system doesn't tell the path.
 fn program(process: &Process) -> PathBuf {
-    process.exe().map_or_else(|| PathBuf::from(process.name()), Path::to_path_buf)
+    path(process).unwrap_or_else(|| PathBuf::from(process.name()))
+}
+
+/// The path of the program a process runs, if the system tells it; of a Windows program Wine
+/// runs, the path Windows knows it by.
+fn path(process: &Process) -> Option<PathBuf> {
+    let exe = process.exe()?;
+    if is_wine(exe) { wine_program(process.cmd()) } else { Some(exe.to_path_buf()) }
+}
+
+fn is_wine(exe: &Path) -> bool {
+    exe.file_name().and_then(OsStr::to_str).is_some_and(|name| WINE_LOADERS.contains(&name))
+}
+
+/// The Windows program a Wine process runs, as the first word of its command line names it,
+/// unless it is one of Wine's own.
+fn wine_program(command: &[OsString]) -> Option<PathBuf> {
+    let program = command.first()?.to_str()?.replace('\\', "/");
+    (!program.to_ascii_lowercase().starts_with(WINE_SYSTEM)).then(|| PathBuf::from(program))
+}
+
+/// What to read of each process: on Linux also its command line, the only place Wine's
+/// processes tell the Windows program they run.
+fn refresh(kind: ProcessRefreshKind, update: UpdateKind) -> ProcessRefreshKind {
+    if cfg!(target_os = "linux") { kind.with_exe(update).with_cmd(update) } else { kind.with_exe(update) }
 }
 
 /// What a program's file says of it, read once per path.
@@ -179,23 +209,27 @@ impl Programs {
     /// the most; of another program, which may run as several processes, the same.
     fn running(&mut self) -> Result<Vec<Program>, Error> {
         let mut system = System::new()?;
-        let refresh = ProcessRefreshKind::nothing().with_memory().with_exe(UpdateKind::Always);
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            refresh(ProcessRefreshKind::nothing().with_memory(), UpdateKind::Always),
+        );
         let own = std::env::current_exe().ok();
         let system_folder = std::env::var_os("SystemRoot").map(PathBuf::from);
         let mut largest: HashMap<String, (PathBuf, u64)> = HashMap::new();
         for process in system.processes().values() {
-            let Some(path) = process.exe() else { continue };
-            if own.as_deref() == Some(path) || system_folder.as_ref().is_some_and(|folder| path.starts_with(folder)) {
+            let Some(path) = path(process) else { continue };
+            if own.as_ref() == Some(&path) || system_folder.as_ref().is_some_and(|folder| path.starts_with(folder)) {
                 continue;
             }
-            let key = match library_game(path) {
+            let key = match library_game(&path) {
                 Some(game) => format!("game {}", game.to_string_lossy().to_lowercase()),
                 None => path.file_name().unwrap_or_default().to_string_lossy().to_lowercase(),
             };
-            let entry = largest.entry(key).or_insert_with(|| (path.to_path_buf(), 0));
-            if process.memory() >= entry.1 {
-                *entry = (path.to_path_buf(), process.memory());
+            let memory = process.memory();
+            let entry = largest.entry(key).or_insert_with(|| (path.clone(), 0));
+            if memory >= entry.1 {
+                *entry = (path, memory);
             }
         }
         let mut programs: Vec<(PathBuf, u64)> = largest.into_values().collect();
@@ -243,8 +277,11 @@ impl Watcher {
             let mut games = games;
             let mut told = None;
             loop {
-                let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet);
-                system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+                system.refresh_processes_specifics(
+                    ProcessesToUpdate::All,
+                    true,
+                    refresh(ProcessRefreshKind::nothing(), UpdateKind::OnlyIfNotSet),
+                );
                 let programs: Vec<PathBuf> = system.processes().values().map(program).collect();
                 let now = any_runs(&games, &programs);
                 if told != Some(now) {
@@ -286,6 +323,20 @@ mod tests {
         assert!(!is(&path(&["Elsewhere", FORTNITE]).to_string_lossy(), &fortnite));
         assert!(any_runs(&[FORTNITE.to_owned()], &[path(&["explorer.exe"]), fortnite]));
         assert!(!any_runs(&[], &[path(&["explorer.exe"])]));
+    }
+
+    #[test]
+    fn a_windows_program_under_wine_is_the_one_its_command_line_names() {
+        let command = |line: &str| vec![OsString::from(line)];
+        let fortnite =
+            wine_program(&command(r"C:\Program Files\Epic Games\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe"))
+                .unwrap();
+        assert!(is(FORTNITE, &fortnite));
+        assert_eq!(library_game(&fortnite), Some(OsStr::new("Fortnite")));
+        assert_eq!(wine_program(&command(r"C:\windows\system32\services.exe")), None);
+        assert_eq!(wine_program(&[]), None);
+        assert!(is_wine(Path::new("/opt/proton/files/lib/wine/x86_64-unix/wine64-preloader")));
+        assert!(!is_wine(Path::new("/usr/bin/foot")));
     }
 
     #[test]

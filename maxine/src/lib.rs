@@ -199,6 +199,8 @@ pub enum Error {
     Call { call: &'static str, status: Status },
     #[error("CUDA's {call}: error {code}")]
     Cuda { call: &'static str, code: i32 },
+    #[error("NVML's {call}: error {code}")]
+    Nvml { call: &'static str, code: i32 },
     #[error("the effect takes frames of {supported:?} samples, not {FRAME}")]
     Frame { supported: Vec<u32> },
     #[error("{0} can't be passed to the runtime: it isn't UTF-8 or holds a nul")]
